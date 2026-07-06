@@ -1,0 +1,12 @@
+The dev command now requires a subcommand:
+  - fastmcp dev inspector harsh_one/server.py — launches your server in the MCP Inspector UI (browser-based, auto-reloads on changes)
+  - fastmcp dev apps harsh_one/server.py:mcp — runs a development app server
+
+
+   python harsh_one/client.py
+
+
+    "GreetServer": {
+      "command": "/Users/harshbsondhi/GenAICourses/udamy/FastMcpStefan/harshWS/FastMCPCourse/.venv/bin/python",
+      "args": ["/Users/harshbsondhi/GenAICourses/udamy/FastMcpStefan/harshWS/FastMCPCourse/harsh_one/server.py"]
+    },

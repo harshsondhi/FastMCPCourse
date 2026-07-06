@@ -1,0 +1,158 @@
+"""
+S7 Deep Dive — Response Caching Semantics
+=========================================
+
+HIDDEN CONCEPTS:
+
+1. CACHE KEY = tool name + normalized arguments (order matters in JSON)
+2. CACHE HIT  = handler NEVER runs (prove with _handler_calls counter)
+3. ONLY SAFE FOR READS — never cache writes/mutations
+4. TTL = time-to-live; after expiry the next call is a MISS
+
+ResponseCachingMiddleware sits CLOSE to the handler (add it late / inner).
+On HIT it short-circuits like auth middleware — inner layers may not run.
+
+Run:
+    uv run python servers/server_caching.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from typing import Any
+
+from fastmcp import FastMCP
+from fastmcp.server.middleware.caching import CallToolSettings, ResponseCachingMiddleware
+
+mcp = FastMCP(name="harsh-s7-caching")
+
+# Proof counter — increments ONLY when the Python handler actually executes
+_handler_calls: dict[str, int] = {"lookup_inventory": 0, "adjust_inventory": 0}
+
+# Simulated inventory DB
+_INVENTORY: dict[str, int] = {"sku-100": 42, "sku-200": 7}
+
+
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+mcp.add_middleware(
+    ResponseCachingMiddleware(
+        call_tool_settings=CallToolSettings(
+            ttl=5,
+            # Explicit allowlist — safer than caching everything by default
+            included_tools={"lookup_inventory"},
+        )
+    )
+)
+
+
+@mcp.tool
+async def lookup_inventory(sku: str) -> dict[str, Any]:
+    """
+    READ path — cached. Watch _handler_calls stay at 1 on repeated identical calls.
+    """
+    _handler_calls["lookup_inventory"] += 1
+    call_no = _handler_calls["lookup_inventory"]
+    log(f"  [HANDLER] lookup_inventory({sku!r}) — execution #{call_no} (MISS if >1 on repeat)")
+    await asyncio.sleep(1.2)  # simulate warehouse API latency
+    qty = _INVENTORY.get(sku, 0)
+    return {"sku": sku, "quantity": qty, "source": "warehouse-api", "handler_execution": call_no}
+
+
+@mcp.tool
+async def adjust_inventory(sku: str, delta: int) -> dict[str, Any]:
+    """
+    WRITE path — intentionally NOT in included_tools.
+
+    HIDDEN TRAP: if you cached this, clients would see stale quantities forever.
+    """
+    _handler_calls["adjust_inventory"] += 1
+    _INVENTORY[sku] = _INVENTORY.get(sku, 0) + delta
+    log(f"  [HANDLER] adjust_inventory({sku!r}, {delta:+d}) — always executes")
+    return {"sku": sku, "new_quantity": _INVENTORY[sku]}
+
+
+@mcp.tool
+async def cache_diagnostics() -> dict[str, Any]:
+    """Expose handler execution counts — proves cache HITs skip the handler."""
+    return {
+        "handler_calls": dict(_handler_calls),
+        "live_inventory": dict(_INVENTORY),
+        "hint": "lookup count stays 1 on cache HIT; adjust always increments",
+    }
+
+
+if __name__ == "__main__":
+    mcp.run()
+
+
+"""
+Client 05 — Cache semantics (HIT skips handler, writes must not cache)
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import time
+from pathlib import Path
+
+from fastmcp import Client
+
+HERE = Path(__file__).resolve().parent
+SERVER = HERE.parent / "servers" / "server_caching.py"
+
+
+def section(title: str) -> None:
+    print(f"\n{'─' * 50}")
+    print(title)
+    print("─" * 50)
+
+
+async def main(full: bool = False) -> None:
+    print("=" * 60)
+    print("S7: Caching — prove handler skipped on HIT")
+    print("=" * 60)
+
+    client = Client(SERVER)
+
+    async with client:
+        section("Call 1 — lookup_inventory MISS (handler execution #1)")
+        t0 = time.perf_counter()
+        r1 = await client.call_tool("lookup_inventory", {"sku": "sku-100"})
+        print(f"  {time.perf_counter() - t0:.2f}s → {r1.data}")
+
+        section("Call 2 — same args → HIT (handler count stays 1)")
+        t0 = time.perf_counter()
+        r2 = await client.call_tool("lookup_inventory", {"sku": "sku-100"})
+        print(f"  {time.perf_counter() - t0:.2f}s → handler_execution={r2.data.get('handler_execution')}")
+
+        section("Write — adjust_inventory (never cached)")
+        await client.call_tool("adjust_inventory", {"sku": "sku-100", "delta": 10})
+        diag = await client.call_tool("cache_diagnostics", {})
+        print(f"  Diagnostics: {diag.data}")
+
+        section("Call 3 — lookup after write — STALE if cached (hidden trap!)")
+        r3 = await client.call_tool("lookup_inventory", {"sku": "sku-100"})
+        print(f"  Cached quantity: {r3.data.get('quantity')}  (live DB has 52)")
+        print("""
+  Hidden concepts:
+    handler_execution stays 1 on HIT — proves handler did not run
+    Caching reads after writes → stale data until TTL expires
+        """)
+
+        if full:
+            section("Wait 5s for TTL expiry → fresh read")
+            await asyncio.sleep(5)
+            r4 = await client.call_tool("lookup_inventory", {"sku": "sku-100"})
+            print(f"  After TTL: quantity={r4.data.get('quantity')} execution=#{r4.data.get('handler_execution')}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--full", action="store_true")
+    args = parser.parse_args()
+    asyncio.run(main(full=args.full))
